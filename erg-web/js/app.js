@@ -6,10 +6,9 @@ import { encodeFit, lapsToCsv, FIT_DEVICES } from './fit.js';
 import { PLANS, planDays, planWorkout, nextDay, recordPlanResult } from './plans.js';
 import { LogbookClient, LOGBOOK_TYPES, buildLogbookResult } from './logbook.js';
 import { suggestTargets, applyTargets } from './insights.js';
-import { StrokeTracker } from './stroke.js';
 import { MULTI_MACHINES, SHORT_NAMES, buildCircuit, buildErgathlon, machinesIn, nextLegOn, splitByMachine } from './multi.js';
 import {
-  MACHINES, PRESETS, WorkoutEngine, buildIntervals, formatDistance, formatPace,
+  MACHINES, PRESETS, WorkoutEngine, splitKindOf, splitForSegment, parseSplitText, describeSplit, buildIntervals, formatDistance, formatPace,
   formatTime, machineInfo, parseDuration,
 } from './workout.js';
 
@@ -30,7 +29,8 @@ const store = {
   },
 };
 
-const settings = { machine: 'rower', fitDevice: 'generic', pushToPm5: true, strokeView: 'curve', ...store.get(SETTINGS_KEY, {}) };
+const settings = { machine: 'rower', fitDevice: 'generic', pushToPm5: true, ...store.get(SETTINGS_KEY, {}) };
+delete settings.strokeView; // setting from the removed stroke panel
 let planProgress = store.get(PLAN_KEY, {});
 const logbook = new LogbookClient();
 
@@ -45,7 +45,6 @@ const state = {
   wakeLock: null,
   summary: null,
   lastCountdownBeep: null,
-  stroke: null, // StrokeTracker while a workout runs
   rep: null, // running averages for the current piece
 };
 
@@ -164,7 +163,37 @@ function selectWorkout(w) {
   setPushStatus('');
   renderPresets();
   renderPlan();
+  renderSplitSetting();
   updateConnectionUi();
+}
+
+// ---------- split setting ----------
+
+// The split box on the Go card. What you type is remembered per workout.
+function renderSplitSetting() {
+  const w = state.workout;
+  const kind = splitKindOf(w);
+  $('#split-row').hidden = !kind;
+  if (!kind) return;
+  const input = $('#split-input');
+  $('#split-label').textContent = kind === 'distance' ? 'Split every (meters)' : kind === 'time' ? 'Split every (m:ss)' : 'Split every (meters, or m:ss)';
+  input.inputMode = kind === 'distance' ? 'numeric' : 'text';
+  const auto = splitForSegment({ ...w, split: null }, w.segments.find((x) => x.type === 'work'));
+  input.placeholder = auto ? `Auto: ${describeSplit(auto)}` : kind === 'time' ? 'e.g. 2:00 (optional)' : 'e.g. 250 (optional)';
+  input.value = settings.splitPrefs?.[w.name] ?? '';
+  const works = w.segments.filter((x) => x.type === 'work').length;
+  $('#split-hint').textContent = works > 1
+    ? 'Each piece is split on this screen and in the FIT file. The PM5 and Logbook keep whole pieces.'
+    : kind === 'either'
+      ? 'Recorded on this screen, in the Logbook and in the FIT file.'
+      : 'Used on the PM5, on this screen, in the Logbook and in the FIT file.';
+  checkSplitInput();
+}
+
+function checkSplitInput() {
+  const { error } = parseSplitText($('#split-input').value, state.workout);
+  $('#split-error').textContent = error ?? '';
+  return !error;
 }
 
 // For a multi-erg workout: one row per machine it uses, each with its own connect buttons.
@@ -363,13 +392,11 @@ function onErgData(update, conn) {
     const active = conn?.machine === e.machineOf(e.segment);
     if (active) Object.assign(state.live, update);
     e.ingest({ ...update, source: conn?.machine }, Date.now());
-    if (active) state.stroke?.ingest(update);
     return;
   }
   if (conn && conn !== state.erg) return; // a multi-erg machine, idle between workouts
   Object.assign(state.live, update);
   e?.ingest(update, Date.now());
-  state.stroke?.ingest(update);
   if (!e) renderLivePreview();
 }
 
@@ -573,6 +600,16 @@ function driveSimulators(engine) {
 }
 
 async function startWorkout() {
+  if (!state.workout.multi) {
+    const { split, error } = parseSplitText($('#split-row').hidden ? '' : $('#split-input').value, state.workout);
+    if (error) {
+      setPushStatus(error, 'error');
+      $('#split-input').focus();
+      return;
+    }
+    const { split: _previous, ...workout } = state.workout;
+    state.workout = split ? { ...workout, split } : workout;
+  }
   const multi = !!state.workout.multi;
   if (multi ? machinesIn(state.workout).some((m) => !connFor(m)) : !state.erg) return;
   if (multi && settings.pushToPm5) {
@@ -589,10 +626,7 @@ async function startWorkout() {
       if (!e) return;
       driveSimulators(e);
       if (index > 0) beep(seg.type === 'work' ? 990 : 520, 350);
-      if (e.multi && index > 0) {
-        loadNextLeg(e, index - 1);
-        setupStrokePanel(); // new machine: start its stroke panel fresh
-      }
+      if (e.multi && index > 0) loadNextLeg(e, index - 1);
     },
     onFinish: (summary) => setTimeout(() => finishWorkout(summary)),
   });
@@ -601,7 +635,6 @@ async function startWorkout() {
   renderSimEffort();
   state.rep = null;
   state.piecesKey = null;
-  setupStrokePanel();
   show('workout');
   state.timer = setInterval(renderWorkout, 200);
   renderWorkout();
@@ -688,7 +721,6 @@ function renderWorkout() {
     : v.seg.kind === 'distance' ? formatTime(proj, true) : formatDistance(proj);
   $('#w-dist').textContent = formatDistance(v.totalDistance);
   $('#w-time').textContent = formatTime(v.totalElapsed);
-  renderStrokePanel();
   renderPieces(e, v, m);
   $('#start-now').hidden = v.state !== 'armed';
 }
@@ -742,105 +774,42 @@ function trackRepAverages(v, isRest) {
 // Completed work pieces, for interval workouts. Shown in the side column on big screens.
 function renderPieces(e, v, m) {
   const panel = $('#w-pieces');
-  const show = v.works > 1;
+  const hasSplits = e.workout.segments.some((x) => splitForSegment(e.workout, x));
+  const show = v.works > 1 || hasSplits;
   panel.dataset.show = String(show);
-  $('#view-workout').dataset.side = show || !$('#w-stroke').hidden ? 'full' : 'empty';
+  $('#view-workout').dataset.side = show ? 'full' : 'empty';
   if (!show) return;
   const done = e.laps.filter((l) => l.type === 'work');
-  const key = `${done.length}:${v.segIndex}`;
+  const key = `${done.length}:${v.segIndex}:${v.splits.length}`;
   if (state.piecesKey === key) return;
   state.piecesKey = key;
+  $('#w-pieces-title').textContent = hasSplits ? 'Splits' : 'Pieces';
   $('#w-pieces-pace').textContent = e.multi ? 'Split' : `/${m.paceUnit}m`;
-  const rows = done.map((l, i) => {
+  const single = v.works === 1;
+  const row = (label, l, cls = '') => {
     const delta = l.targetPace && l.pace ? l.pace - l.targetPace : null;
-    const cls = delta == null ? '' : delta <= 0 ? 'ahead' : 'behind';
+    const vsCls = delta == null ? '' : delta <= 0 ? 'ahead' : 'behind';
     const vs = delta == null ? '' : `${delta <= 0 ? '−' : '+'}${Math.abs(delta).toFixed(1)}s`;
-    const label = e.multi ? `${i + 1} ${shortName(l.machine)}` : i + 1;
     const pace = e.multi && machineInfo(l.machine).paceUnit !== 500 ? `${formatPace(l.pace)} /1k` : formatPace(l.pace);
-    return `<tr><td>${label}</td><td>${pace}</td><td>${l.avgCadence || '--'}</td><td>${l.avgPower || '--'}</td><td>${l.avgHr ?? '--'}</td><td class="${cls}">${vs}</td></tr>`;
+    return `<tr class="${cls}"><td>${label}</td><td>${pace}</td><td>${l.avgCadence || '--'}</td><td>${l.avgPower || '--'}</td><td>${l.avgHr ?? '--'}</td><td class="${vsCls}">${vs}</td></tr>`;
+  };
+  // Split labels: 1, 2, 3 for a single piece; 2.1, 2.2 for the splits of piece 2.
+  const splitLabel = (piece, k) => (single ? String(k + 1) : `${piece}.${k + 1}`);
+  const rows = [];
+  done.forEach((l, i) => {
+    const multiSplits = l.splits?.length > 1;
+    if (!single) rows.push(row(e.multi ? `${i + 1} ${shortName(l.machine)}` : i + 1, l, multiSplits ? 'piece' : ''));
+    if (multiSplits) l.splits.forEach((sp, k) => rows.push(row(splitLabel(i + 1, k), sp, single ? '' : 'split')));
   });
-  if (v.seg.type === 'work' && done.length < v.works) rows.push(`<tr class="current"><td>${done.length + 1}</td><td colspan="5">in progress</td></tr>`);
+  if (v.seg.type === 'work' && done.length < v.works) {
+    const n = done.length + 1;
+    v.splits.forEach((sp, k) => rows.push(row(splitLabel(n, k), sp, single ? '' : 'split')));
+    const label = v.split ? splitLabel(n, v.splits.length) : n;
+    rows.push(`<tr class="current"><td>${label}</td><td colspan="5">in progress</td></tr>`);
+  }
   $('#w-pieces-body').innerHTML = rows.join('');
-}
-
-// ---------- stroke panel: force curve and stroke numbers ----------
-
-function setupStrokePanel() {
-  const e = state.engine;
-  const machine = e?.multi ? e.machineOf(e.segment) : settings.machine;
-  const kind = e?.multi ? connFor(machine)?.kind : state.erg?.kind;
-  const hasStrokes = (kind === 'pm5' || kind === 'sim') && machineInfo(machine).paceUnit === 500;
-  state.stroke = hasStrokes ? new StrokeTracker() : null;
-  $('#w-stroke').hidden = !hasStrokes;
-  if (!hasStrokes) return;
-  if (settings.strokeView !== 'off') settings.strokeView = 'curve'; // older saved choices
-  $('#stroke-view').value = settings.strokeView;
-  $('#w-stroke-body').dataset.view = settings.strokeView;
-  drawForceCurve($('#w-curve'), []);
-  for (const id of ['#w-length', '#w-peak', '#w-ratio']) $(id).textContent = '--';
-  $('#w-hint').hidden = true;
-  state.strokeDrawn = -1;
-}
-
-// Redrawn from the screen update loop, only when a new stroke has arrived.
-function renderStrokePanel() {
-  const tracker = state.stroke;
-  if (!tracker || tracker.version === state.strokeDrawn) return;
-  state.strokeDrawn = tracker.version;
-  renderStrokeNumbers(tracker);
-}
-
-function renderStrokeNumbers(tracker) {
-  const s = tracker.stroke;
-  if (s) {
-    $('#w-length').textContent = s.driveLength ? `${s.driveLength.toFixed(2)} m` : '--';
-    $('#w-peak').textContent = s.peakForce ? `${Math.round(s.peakForce)} lb` : '--';
-    $('#w-ratio').textContent = tracker.ratio ? `1 : ${tracker.ratio.toFixed(1)}` : '--';
-  }
-  drawForceCurve($('#w-curve'), tracker.curves);
-  const hint = tracker.hint;
-  $('#w-hint').hidden = !hint;
-  $('#w-hint').textContent = hint?.text ?? '';
-}
-
-// Force through the drive for the latest stroke, with the few before it drawn faint behind.
-function drawForceCurve(svg, curves) {
-  const W = 300;
-  const H = 150;
-  const left = 34;
-  const right = 292;
-  const top = 24;
-  const bottom = 132;
-  if (!curves.length) {
-    svg.innerHTML = `<text class="curve-empty" x="${W / 2}" y="${H / 2}" text-anchor="middle">Force curve appears after your first stroke</text>`;
-    return;
-  }
-  const peak = Math.max(...curves.flat());
-  const step = peak > 300 ? 100 : 50;
-  const yMax = Math.max(step, Math.ceil(peak / step) * step);
-  const x = (i, n) => left + (i / (n - 1)) * (right - left);
-  const y = (f) => bottom - (f / yMax) * (bottom - top);
-  const line = (c) => c.map((f, i) => `${x(i, c.length).toFixed(1)},${y(f).toFixed(1)}`).join(' ');
-
-  let out = '';
-  for (let g = 0; g <= yMax; g += step) {
-    out += `<line class="curve-grid" x1="${left}" x2="${right}" y1="${y(g)}" y2="${y(g)}"/>`;
-    out += `<text class="curve-axis" x="${left - 6}" y="${y(g) + 3}" text-anchor="end">${g}</text>`;
-  }
-  out += `<text class="curve-axis" x="${left}" y="${H - 2}">catch</text><text class="curve-axis" x="${right}" y="${H - 2}" text-anchor="end">finish</text>`;
-  out += `<text class="curve-axis" x="${left - 6}" y="10" text-anchor="end">lb</text>`;
-  const older = curves.slice(0, -1);
-  older.forEach((c, i) => {
-    out += `<polyline class="curve-old" style="opacity:${(0.15 + (0.3 * (i + 1)) / older.length).toFixed(2)}" points="${line(c)}"/>`;
-  });
-  const latest = curves.at(-1);
-  out += `<polyline class="curve-new" points="${line(latest)}"/>`;
-  const pi = latest.indexOf(Math.max(...latest));
-  const px = x(pi, latest.length);
-  const py = y(latest[pi]);
-  out += `<circle class="curve-peak" r="4.5" cx="${px.toFixed(1)}" cy="${py.toFixed(1)}"/>`;
-  out += `<text class="curve-axis" x="${px.toFixed(1)}" y="${(py - 8).toFixed(1)}" text-anchor="middle">${Math.round(latest[pi])}</text>`;
-  svg.innerHTML = out;
+  const wrap = $('#w-pieces-wrap');
+  wrap.scrollTop = wrap.scrollHeight; // keep the newest split in view
 }
 
 // Multi-erg: one chip per machine, so a monitor that fell asleep is spotted before the changeover.
@@ -867,7 +836,6 @@ function stopWorkoutLoop() {
   clearInterval(state.timer);
   state.timer = null;
   state.engine = null;
-  state.stroke = null;
   state.wakeLock?.release?.().catch(() => {});
   state.wakeLock = null;
 }
@@ -921,26 +889,43 @@ function renderSummary(s) {
   $('#s-pace-head').textContent = s.multi ? 'Split' : `/${m.paceUnit}m`;
   $('#s-cad-head').textContent = s.multi ? 'Rate' : m.cadenceUnit.toUpperCase();
   let n = 0;
-  $('#s-laps').replaceChildren(...s.laps.map((l) => {
+  const makeRow = (cells, cls) => {
     const tr = document.createElement('tr');
-    const off = l.type !== 'work';
-    if (off) tr.className = 'rest';
-    const unitNote = s.multi && machineInfo(l.machine).paceUnit !== 500 ? ' /1k' : '';
-    const cells = [
-      l.type === 'rest' ? 'rest' : l.type === 'transition' ? 'change' : s.multi ? `${++n} ${shortName(l.machine)}` : String(++n),
-      formatTime(l.duration, true),
-      Math.round(l.distance).toLocaleString('en-US'),
-      off ? '--' : formatPace(l.pace) + unitNote,
-      l.avgPower || '--',
-      off ? '--' : l.avgCadence || '--',
-      l.avgHr ?? '--',
-    ];
+    if (cls) tr.className = cls;
     for (const c of cells) {
       const td = document.createElement('td');
       td.textContent = c;
       tr.append(td);
     }
     return tr;
+  };
+  $('#s-laps').replaceChildren(...s.laps.flatMap((l) => {
+    const off = l.type !== 'work';
+    const unitNote = s.multi && machineInfo(l.machine).paceUnit !== 500 ? ' /1k' : '';
+    const label = l.type === 'rest' ? 'rest' : l.type === 'transition' ? 'change' : s.multi ? `${++n} ${shortName(l.machine)}` : String(++n);
+    const rows = [makeRow([
+      label,
+      formatTime(l.duration, true),
+      Math.round(l.distance).toLocaleString('en-US'),
+      off ? '--' : formatPace(l.pace) + unitNote,
+      l.avgPower || '--',
+      off ? '--' : l.avgCadence || '--',
+      l.avgHr ?? '--',
+    ], off ? 'rest' : '')];
+    if (!off && l.splits?.length > 1) {
+      for (const sp of l.splits) {
+        rows.push(makeRow([
+          `${label}.${sp.index + 1}`,
+          formatTime(sp.duration, true),
+          Math.round(sp.distance).toLocaleString('en-US'),
+          formatPace(sp.pace) + unitNote,
+          sp.avgPower || '--',
+          sp.avgCadence || '--',
+          sp.avgHr ?? '--',
+        ], 'split'));
+      }
+    }
+    return rows;
   }));
 }
 
@@ -1138,11 +1123,6 @@ function init() {
 
   for (const btn of document.querySelectorAll('[data-connect]')) btn.addEventListener('click', () => connect(btn.dataset.connect));
   $('#machine').addEventListener('change', (e) => setMachine(e.target.value));
-  $('#stroke-view').addEventListener('change', (e) => {
-    settings.strokeView = e.target.value;
-    store.set(SETTINGS_KEY, settings);
-    $('#w-stroke-body').dataset.view = settings.strokeView;
-  });
   $('#fit-device').addEventListener('change', (e) => { settings.fitDevice = e.target.value; store.set(SETTINGS_KEY, settings); });
 
   setupMultiForm();
@@ -1160,6 +1140,13 @@ function init() {
   });
 
   $('#start').addEventListener('click', startWorkout);
+  $('#split-input').addEventListener('input', (ev) => {
+    settings.splitPrefs = { ...settings.splitPrefs, [state.workout.name]: ev.target.value.trim() };
+    store.set(SETTINGS_KEY, settings);
+    setPushStatus('');
+    checkSplitInput();
+  });
+  renderSplitSetting();
   $('#start-now').addEventListener('click', () => state.engine?.startNow(Date.now()));
   $('#end').addEventListener('click', () => {
     const e = state.engine;
